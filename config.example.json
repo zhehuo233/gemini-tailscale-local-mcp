@@ -1,0 +1,36 @@
+{
+  "host": "127.0.0.1",
+  "port": 18787,
+  "secretPathToken": "",
+  "allowedRoots": [
+    "./workspace"
+  ],
+  "allowRunCommand": true,
+  "commandTimeoutSec": 30,
+  "maxCommandTimeoutSec": 120,
+  "blockedFileNames": [
+    ".env",
+    "credentials.json",
+    "secrets.json",
+    "id_rsa",
+    "id_ed25519"
+  ],
+  "blockedExtensions": [
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx"
+  ],
+  "ignoredDirs": [
+    ".git",
+    "node_modules",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target"
+  ]
+}

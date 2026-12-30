@@ -1,0 +1,12 @@
+# Local secrets, runtime state, and logs (never commit)
+config.json
+permanent-url.txt
+current-url.txt
+audit.log
+*.log
+.env
+.env.*
+
+# Default local workspace & dependencies
+workspace/
+node_modules/
