@@ -4,6 +4,8 @@
 
 > Zero-dependency hardened Streamable HTTP MCP server + Tailscale Funnel setup guide for connecting Web/Desktop Google Gemini (`Connected Apps -> + Custom`) to a local coding workspace with a free permanent HTTPS domain.
 
+> 🤖 AI / 新对话接手本项目：请先阅读 [AGENTS.md](AGENTS.md)（项目结构、代码地图、进度与待办）。
+
 ---
 
 ## 为什么采用这个方案？
@@ -75,7 +77,7 @@ copy config.example.json config.json
 node test-smoke.mjs
 ```
 
-通过后会验证 10 个工具的完整读写流程、未授权 `404` 拦截、路径穿越拦截、`.env` 写入拦截与危险命令拦截。
+通过后会验证 12 个工具的完整读写流程、图片回传（PNG 原样回传 / BMP 自动转 PNG / 预览链接 / MCP Apps 查看器资源）、未授权 `404` 拦截、路径穿越拦截、`.env` 写入拦截与危险命令拦截。
 
 ### 第 3 步：注册无黑窗开机常驻服务（Windows）
 
@@ -120,13 +122,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\install-au
 
 ---
 
-## 内置 MCP 工具清单（10 个）
+## 内置 MCP 工具清单（12 个）
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `list_workspace_roots` | 查看已授权的白名单目录及当前权限配置 |
 | `list_directory` | 递归列出目录结构（自动跳过 `node_modules`、`.git` 与敏感文件） |
 | `read_file` | 按 1-based 行号分页读取 UTF-8 文本文件（单次上限 500 行 / 64 KB，自动拦截二进制文件） |
+| `read_image` | 读取本地图片，返回 MCP `image` 内容块、MCP Apps 内联查看器资源及短时预览链接，详见下文「图片回传」 |
+| `get_image_data` | 仅供 `read_image` 的内联查看器 UI 调用的内部工具（`visibility: ["app"]`），按 `image_id` 读取缓存图片字节 |
 | `write_file` | 创建或覆写文本文件（自动建父目录） |
 | `edit_file` | 精确字符串替换（默认要求唯一匹配，防止误改） |
 | `create_directory` | 递归创建目录 |
@@ -134,6 +138,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\install-au
 | `search_files` | 支持字面文本、正则与文件名搜索 |
 | `git_status_diff` | 只读查看 `git status` / `diff` / `diff_staged` / `log` / `branch` |
 | `run_command` | 在白名单目录内执行受控命令（可通过 `config.json` 的 `allowRunCommand: false` 关闭） |
+
+### 图片回传（`read_image`）
+
+- 通过文件头魔数识别格式（不信任扩展名）：PNG / JPEG / WebP / GIF / BMP / TIFF / HEIC / HEIF。
+- PNG、JPEG、WebP、HEIC/HEIF 且不超过 `maxImageBytes`（默认 4 MB）时**原样字节回传**。
+- GIF / BMP / TIFF、超出大小上限、或显式传入 `max_dimension` / `format` 时，使用系统自带能力零依赖转码：Windows 走 `System.Drawing`（PowerShell），macOS 走 `sips`；先尝试 PNG，仍超限则降级为 JPEG（质量 85）并逐步缩小边长。
+- Linux 下不做转码：原生格式且不超限时照常回传，否则报错。
+- 可选参数：`max_dimension`（64–8192，限制最长边像素）、`format`（`auto` / `png` / `jpeg`）。
+- 相关 `config.json` 选项：`maxImageBytes`（单张回传字节上限）、`allowImageTranscode`（设为 `false` 可禁用转码子进程）、`imagePreviewLinks`（设为 `false` 可关闭短时预览链接）、`imageLinkTtlSec`（链接有效期，默认 900 秒）、`publicBaseUrl`（自动识别公网域名失败时手动填写，如 `https://your-device.your-tailnet.ts.net`）。
+
+> **为什么需要三层回传？** Gemini 的 Connected Apps 目前会丢弃 MCP 工具返回的 `type: "image"` 内容块，用户只能看到文字元信息。因此本项目同时提供三层机制：
+> 1. **MCP Apps 内联查看器**（`ui://gemini-local-mcp/image-viewer.html`，`text/html;profile=mcp-app`）：当宿主支持 MCP Apps 时，会在对话中通过沙箱 iframe 直接渲染图片并支持点击放大。
+> 2. **短时 HTTPS 预览链接**：`https://<你的域名>/img/<32位随机ID>.<ext>`，使用 192 位加密随机 ID、默认 15 分钟自动过期、仅保存在内存中（重启服务即失效），且只能访问已被授权 `read_image` 读过的图片。在 Gemini 聊天里点开链接即可看原图。如需禁用，在 `config.json` 中设置 `"imagePreviewLinks": false`。
+> 3. **标准 MCP `image` 内容块**：保留给原生支持图片块的 MCP 客户端（如 Claude、Cursor 等）使用。
 
 ---
 
