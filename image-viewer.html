@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Image Viewer</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--color-background-primary, transparent);
+      color: var(--color-text-primary, inherit);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .wrap {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .stage {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 96px;
+      overflow: auto;
+      border-radius: 8px;
+      padding: 8px;
+      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.25));
+      background: repeating-conic-gradient(#8882 0 25%, transparent 0 50%) 50% / 16px 16px;
+    }
+    .stage img {
+      display: block;
+      max-width: 100%;
+      max-height: 70vh;
+      height: auto;
+      cursor: zoom-in;
+      border-radius: 4px;
+    }
+    .stage img.full {
+      max-width: none;
+      max-height: none;
+      cursor: zoom-out;
+    }
+    .status {
+      color: var(--color-text-secondary, #666);
+      font-size: 12px;
+      text-align: center;
+      padding: 12px 8px;
+    }
+    .status.error {
+      color: var(--color-text-danger, #c0392b);
+    }
+    .meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      color: var(--color-text-secondary, #666);
+      font-size: 12px;
+    }
+    .meta-info {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      min-width: 0;
+    }
+    .meta-name {
+      color: var(--color-text-primary, inherit);
+      font-weight: 500;
+      word-break: break-all;
+    }
+    .open-btn {
+      appearance: none;
+      border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.35));
+      background: var(--color-background-secondary, rgba(128, 128, 128, 0.1));
+      color: var(--color-text-primary, inherit);
+      font: inherit;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .open-btn:hover {
+      background: var(--color-background-tertiary, rgba(128, 128, 128, 0.2));
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="stage" class="stage">
+      <div id="status" class="status">正在加载图片…</div>
+      <img id="img" class="hidden" alt="" />
+    </div>
+    <div id="meta" class="meta hidden">
+      <div class="meta-info">
+        <span id="meta-name" class="meta-name"></span>
+        <span id="meta-dim"></span>
+        <span id="meta-mime"></span>
+        <span id="meta-size"></span>
+      </div>
+      <button id="open-btn" class="open-btn hidden" type="button">打开原图</button>
+    </div>
+    <div id="warn" class="status error hidden"></div>
+  </div>
+  <script>
+    (function () {
+      "use strict";
+
+      var stageEl = document.getElementById("stage");
+      var statusEl = document.getElementById("status");
+      var imgEl = document.getElementById("img");
+      var metaEl = document.getElementById("meta");
+      var metaNameEl = document.getElementById("meta-name");
+      var metaDimEl = document.getElementById("meta-dim");
+      var metaMimeEl = document.getElementById("meta-mime");
+      var metaSizeEl = document.getElementById("meta-size");
+      var openBtn = document.getElementById("open-btn");
+      var warnEl = document.getElementById("warn");
+
+      var nextId = 1;
+      var pending = new Map();
+      var currentPreviewUrl = null;
+      var fallbackTried = false;
+
+      function send(msg) {
+        try {
+          window.parent.postMessage(msg, "*");
+        } catch (err) {
+          // ignore
+        }
+      }
+
+      function request(method, params) {
+        return new Promise(function (resolve, reject) {
+          var id = nextId++;
+          var timer = setTimeout(function () {
+            if (pending.has(id)) {
+              pending.delete(id);
+              reject(new Error("Request timed out: " + method));
+            }
+          }, 20000);
+          pending.set(id, { resolve: resolve, reject: reject, timer: timer });
+          send({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+        });
+      }
+
+      function notify(method, params) {
+        send({ jsonrpc: "2.0", method: method, params: params || {} });
+      }
+
+      function reportSize() {
+        var rect = document.documentElement.getBoundingClientRect();
+        notify("ui/notifications/size-changed", {
+          width: Math.ceil(rect.width),
+          height: Math.ceil(rect.height),
+        });
+      }
+
+      function showStatus(text, isError) {
+        statusEl.textContent = text;
+        statusEl.classList.toggle("error", Boolean(isError));
+        statusEl.classList.remove("hidden");
+      }
+
+      function showWarn(text) {
+        if (!text) {
+          warnEl.textContent = "";
+          warnEl.classList.add("hidden");
+          return;
+        }
+        warnEl.textContent = text;
+        warnEl.classList.remove("hidden");
+      }
+
+      function baseName(p) {
+        if (!p || typeof p !== "string") return "image";
+        var parts = p.split(/[\\/]/);
+        return parts[parts.length - 1] || p;
+      }
+
+      function applyContext(ctx) {
+        if (!ctx || typeof ctx !== "object") return;
+        if (ctx.theme === "dark" || ctx.theme === "light") {
+          document.documentElement.style.colorScheme = ctx.theme;
+        }
+        var vars = ctx.styles && ctx.styles.variables;
+        if (vars && typeof vars === "object") {
+          var keys = Object.keys(vars);
+          for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (typeof vars[k] === "string") {
+              document.documentElement.style.setProperty(k, vars[k]);
+            }
+          }
+        }
+      }
+
+      function renderMeta(sc, fallbackMime) {
+        var name = sc && sc.path ? baseName(sc.path) : "image";
+        metaNameEl.textContent = name;
+        imgEl.alt = name;
+        if (sc && sc.width && sc.height) {
+          metaDimEl.textContent = sc.width + "×" + sc.height;
+        } else {
+          metaDimEl.textContent = "";
+        }
+        metaMimeEl.textContent = (sc && sc.mimeType) || fallbackMime || "";
+        if (sc && typeof sc.bytes === "number") {
+          metaSizeEl.textContent = (sc.bytes / 1024).toFixed(sc.bytes >= 102400 ? 0 : 1) + " KB";
+        } else {
+          metaSizeEl.textContent = "";
+        }
+        currentPreviewUrl = sc && typeof sc.previewUrl === "string" ? sc.previewUrl : null;
+        openBtn.classList.toggle("hidden", !currentPreviewUrl);
+        metaEl.classList.remove("hidden");
+      }
+
+      function setImageSrc(src, isDataUri) {
+        imgEl.classList.add("hidden");
+        imgEl.classList.remove("full");
+        imgEl.dataset.isData = isDataUri ? "1" : "0";
+        imgEl.src = src;
+      }
+
+      imgEl.addEventListener("load", function () {
+        statusEl.classList.add("hidden");
+        imgEl.classList.remove("hidden");
+        if (!metaDimEl.textContent && imgEl.naturalWidth && imgEl.naturalHeight) {
+          metaDimEl.textContent = imgEl.naturalWidth + "×" + imgEl.naturalHeight;
+        }
+        reportSize();
+      });
+
+      imgEl.addEventListener("error", function () {
+        if (imgEl.dataset.isData === "1" && !fallbackTried && currentPreviewUrl) {
+          fallbackTried = true;
+          setImageSrc(currentPreviewUrl, false);
+          return;
+        }
+        imgEl.classList.add("hidden");
+        showStatus("图片加载失败", true);
+        reportSize();
+      });
+
+      imgEl.addEventListener("click", function () {
+        imgEl.classList.toggle("full");
+        reportSize();
+      });
+
+      openBtn.addEventListener("click", function () {
+        if (!currentPreviewUrl) return;
+        request("ui/open-link", { url: currentPreviewUrl }).catch(function () {
+          try {
+            window.open(currentPreviewUrl, "_blank", "noopener,noreferrer");
+          } catch (err) {
+            // ignore
+          }
+        });
+      });
+
+      async function handleResult(r) {
+        fallbackTried = false;
+        showWarn("");
+        if (!r || typeof r !== "object") {
+          showStatus("Image data unavailable", true);
+          return;
+        }
+        var sc = r.structuredContent && typeof r.structuredContent === "object" ? r.structuredContent : {};
+        renderMeta(sc, "");
+
+        var content = Array.isArray(r.content) ? r.content : [];
+        var imgBlock = null;
+        for (var i = 0; i < content.length; i++) {
+          var item = content[i];
+          if (item && item.type === "image" && typeof item.data === "string" && item.data.length > 0) {
+            imgBlock = item;
+            break;
+          }
+        }
+        if (imgBlock) {
+          var mime = typeof imgBlock.mimeType === "string" ? imgBlock.mimeType : sc.mimeType || "image/png";
+          renderMeta(sc, mime);
+          setImageSrc("data:" + mime + ";base64," + imgBlock.data, true);
+          return;
+        }
+
+        if (typeof sc.imageId === "string" && sc.imageId.length > 0) {
+          try {
+            showStatus("正在获取图片数据…", false);
+            var toolRes = await request("tools/call", {
+              name: "get_image_data",
+              arguments: { image_id: sc.imageId },
+            });
+            var tsc = toolRes && toolRes.structuredContent;
+            if (tsc && typeof tsc.data === "string" && tsc.data.length > 0) {
+              var tmime = typeof tsc.mimeType === "string" ? tsc.mimeType : sc.mimeType || "image/png";
+              renderMeta(sc, tmime);
+              setImageSrc("data:" + tmime + ";base64," + tsc.data, true);
+              return;
+            }
+          } catch (err) {
+            // fall through to previewUrl
+          }
+        }
+
+        if (typeof sc.previewUrl === "string" && sc.previewUrl.length > 0) {
+          fallbackTried = true;
+          setImageSrc(sc.previewUrl, false);
+          return;
+        }
+
+        showStatus("Image data unavailable", true);
+        reportSize();
+      }
+
+      window.addEventListener("message", function (ev) {
+        if (ev.source !== window.parent) return;
+        var msg = ev.data;
+        if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+        var hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+        var hasMethod = typeof msg.method === "string";
+
+        if (hasId && !hasMethod && (Object.prototype.hasOwnProperty.call(msg, "result") || Object.prototype.hasOwnProperty.call(msg, "error"))) {
+          var entry = pending.get(msg.id);
+          if (!entry) return;
+          pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.error) {
+            entry.reject(new Error(msg.error.message || "RPC error"));
+          } else {
+            entry.resolve(msg.result);
+          }
+          return;
+        }
+
+        if (!hasMethod) return;
+
+        if (msg.method === "ui/notifications/tool-result") {
+          handleResult(msg.params);
+          return;
+        }
+        if (msg.method === "ui/notifications/host-context-changed") {
+          applyContext(msg.params);
+          return;
+        }
+        if (msg.method === "ui/resource-teardown" || msg.method === "ping") {
+          if (hasId) send({ jsonrpc: "2.0", id: msg.id, result: {} });
+          return;
+        }
+        if (hasId) {
+          send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found: " + msg.method } });
+        }
+      });
+
+      if (typeof ResizeObserver === "function") {
+        var ro = new ResizeObserver(function () {
+          reportSize();
+        });
+        ro.observe(document.body);
+      }
+
+      request("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "gemini-local-mcp-image-viewer", version: "1.0.0" },
+        appCapabilities: { availableDisplayModes: ["inline"] },
+      })
+        .then(function (res) {
+          if (res && res.hostContext) applyContext(res.hostContext);
+          notify("ui/notifications/initialized", {});
+          reportSize();
+        })
+        .catch(function (err) {
+          showWarn("宿主握手提示：" + (err && err.message ? err.message : String(err)));
+          notify("ui/notifications/initialized", {});
+          reportSize();
+        });
+    })();
+  </script>
+</body>
+</html>

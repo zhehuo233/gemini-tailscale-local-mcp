@@ -1,6 +1,6 @@
 {
   "name": "gemini-tailscale-local-mcp",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Zero-dependency hardened Streamable HTTP local MCP server + Tailscale Funnel guide for connecting Web/Desktop Google Gemini to a local coding workspace",
   "type": "module",
   "license": "MIT",

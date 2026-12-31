@@ -6,6 +6,11 @@
     "./workspace"
   ],
   "allowRunCommand": true,
+  "maxImageBytes": 4194304,
+  "allowImageTranscode": true,
+  "imagePreviewLinks": true,
+  "imageLinkTtlSec": 900,
+  "publicBaseUrl": "",
   "commandTimeoutSec": 30,
   "maxCommandTimeoutSec": 120,
   "blockedFileNames": [

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -17,6 +18,13 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_READ_BYTES = 64 * 1024;
 const MAX_READ_LINES = 500;
 const MAX_CMD_OUTPUT_BYTES = 32 * 1024;
+const MAX_IMAGE_SOURCE_BYTES = 50 * 1024 * 1024; // hard cap on source image files
+// Formats that Gemini / most MCP clients can display natively without transcoding
+const NATIVE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/heic", "image/heif"]);
+const IMAGE_VIEWER_URI = "ui://gemini-local-mcp/image-viewer.html";
+const IMAGE_VIEWER_MIME = "text/html;profile=mcp-app";
+const IMAGE_CACHE_MAX_ENTRIES = 32;
+const imageCache = new Map();
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2025-06-18",
   "2025-03-26",
@@ -29,6 +37,11 @@ const DEFAULT_CONFIG = {
   secretPathToken: "",
   allowedRoots: ["./workspace"],
   allowRunCommand: true,
+  maxImageBytes: 4 * 1024 * 1024,
+  allowImageTranscode: true,
+  imagePreviewLinks: true,
+  imageLinkTtlSec: 900,
+  publicBaseUrl: "",
   commandTimeoutSec: 30,
   maxCommandTimeoutSec: 120,
   blockedFileNames: [
@@ -199,11 +212,11 @@ function sanitizeEnv() {
   return env;
 }
 
-function runSubprocess(exe, args, cwd, timeoutMs) {
+function runSubprocess(exe, args, cwd, timeoutMs, env = sanitizeEnv()) {
   return new Promise((resolve) => {
     const child = spawn(exe, args, {
       cwd,
-      env: sanitizeEnv(),
+      env,
       windowsHide: true,
     });
     let stdout = "";
@@ -265,6 +278,242 @@ function runSubprocess(exe, args, cwd, timeoutMs) {
 }
 
 // ============================================================================
+// Image helpers (zero-dependency: magic-byte sniffing + OS-native transcoding)
+// ============================================================================
+
+function sniffImageMime(buf) {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf.subarray(1, 4).toString("latin1") === "PNG") return "image/png";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  const head6 = buf.subarray(0, 6).toString("latin1");
+  if (head6 === "GIF87a" || head6 === "GIF89a") return "image/gif";
+  if (buf.subarray(0, 4).toString("latin1") === "RIFF" && buf.subarray(8, 12).toString("latin1") === "WEBP") {
+    return "image/webp";
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return "image/bmp";
+  if (
+    (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+    (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+  ) {
+    return "image/tiff";
+  }
+  if (buf.subarray(4, 8).toString("latin1") === "ftyp") {
+    const brand = buf.subarray(8, 12).toString("latin1");
+    if (["heic", "heix", "heim", "heis"].includes(brand)) return "image/heic";
+    if (["mif1", "msf1", "heif"].includes(brand)) return "image/heif";
+    if (brand === "avif" || brand === "avis") return "image/avif";
+  }
+  return null;
+}
+
+const WIN_TRANSCODE_PS = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$src = $env:MCP_IMG_SRC; $dst = $env:MCP_IMG_DST; $max = [int]$env:MCP_IMG_MAX; $fmt = $env:MCP_IMG_FMT
+$img = [System.Drawing.Image]::FromFile($src)
+try {
+  $w = $img.Width; $h = $img.Height; $scale = 1.0
+  if ($max -gt 0 -and ($w -gt $max -or $h -gt $max)) { $scale = [Math]::Min($max / $w, $max / $h) }
+  $nw = [Math]::Max(1, [int][Math]::Round($w * $scale)); $nh = [Math]::Max(1, [int][Math]::Round($h * $scale))
+  $bmp = New-Object System.Drawing.Bitmap $nw, $nh
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = 'HighQualityBicubic'; $g.PixelOffsetMode = 'HighQuality'; $g.SmoothingMode = 'HighQuality'
+  if ($fmt -eq 'jpeg') { $g.Clear([System.Drawing.Color]::White) }
+  $g.DrawImage($img, 0, 0, $nw, $nh); $g.Dispose()
+  if ($fmt -eq 'jpeg') {
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
+    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), ([long]85)
+    $bmp.Save($dst, $codec, $ep)
+  } else {
+    $bmp.Save($dst, [System.Drawing.Imaging.ImageFormat]::Png)
+  }
+  $bmp.Dispose()
+  Write-Output ("{0}x{1}->{2}x{3}" -f $w, $h, $nw, $nh)
+} finally { $img.Dispose() }
+`;
+
+function canTranscodeImages() {
+  if (config.allowImageTranscode === false) return false;
+  return process.platform === "win32" || process.platform === "darwin";
+}
+
+/** Re-encode an image to PNG/JPEG, optionally bounding the longest edge. Returns { buf, mime, note }. */
+async function transcodeImage(srcPath, { maxDim = 0, format = "png" } = {}) {
+  if (!canTranscodeImages()) {
+    throw new Error("Image transcoding is unavailable on this platform (supported: Windows, macOS).");
+  }
+  const ext = format === "jpeg" ? ".jpg" : ".png";
+  const dst = path.join(os.tmpdir(), `mcp-img-${crypto.randomBytes(8).toString("hex")}${ext}`);
+  try {
+    let res;
+    if (process.platform === "win32") {
+      const env = sanitizeEnv();
+      Object.assign(env, {
+        MCP_IMG_SRC: srcPath,
+        MCP_IMG_DST: dst,
+        MCP_IMG_MAX: String(Math.max(0, Math.floor(maxDim) || 0)),
+        MCP_IMG_FMT: format,
+      });
+      res = await runSubprocess(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WIN_TRANSCODE_PS],
+        os.tmpdir(),
+        30000,
+        env
+      );
+    } else {
+      const sipsArgs = ["-s", "format", format === "jpeg" ? "jpeg" : "png"];
+      if (maxDim > 0) sipsArgs.push("-Z", String(Math.floor(maxDim)));
+      sipsArgs.push(srcPath, "--out", dst);
+      res = await runSubprocess("/usr/bin/sips", sipsArgs, os.tmpdir(), 30000);
+    }
+    if (res.exitCode !== 0 || !fsSync.existsSync(dst)) {
+      throw new Error(`Image transcode failed: ${(res.stderr || res.stdout || "unknown error").trim().slice(0, 400)}`);
+    }
+    const buf = await fs.readFile(dst);
+    return { buf, mime: format === "jpeg" ? "image/jpeg" : "image/png", note: res.stdout.trim() };
+  } finally {
+    fs.unlink(dst).catch(() => {});
+  }
+}
+
+function putCachedImage(entry) {
+  const now = Date.now();
+  for (const [k, v] of imageCache) {
+    if (v.expiresAt <= now) imageCache.delete(k);
+  }
+  while (imageCache.size >= IMAGE_CACHE_MAX_ENTRIES) {
+    const oldestKey = imageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    imageCache.delete(oldestKey);
+  }
+  const id = crypto.randomBytes(24).toString("base64url");
+  const ttlMs = Math.max(60, Number(config.imageLinkTtlSec) || 900) * 1000;
+  const expiresAt = now + ttlMs;
+  imageCache.set(id, { ...entry, expiresAt });
+  return { id, expiresAt };
+}
+
+function getCachedImage(id) {
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(id)) return null;
+  const entry = imageCache.get(id);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    imageCache.delete(id);
+    return null;
+  }
+  return entry;
+}
+
+function imageDimensions(buf, mime) {
+  try {
+    if (mime === "image/png" && buf.length >= 24) {
+      return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+    }
+    if (mime === "image/gif" && buf.length >= 10) {
+      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+    if (mime === "image/bmp" && buf.length >= 26) {
+      return { width: Math.abs(buf.readInt32LE(18)), height: Math.abs(buf.readInt32LE(22)) };
+    }
+    if (mime === "image/jpeg") {
+      let off = 2;
+      while (off + 4 < buf.length) {
+        if (buf[off] !== 0xff) {
+          off++;
+          continue;
+        }
+        while (off < buf.length && buf[off] === 0xff) off++;
+        if (off >= buf.length) break;
+        const marker = buf[off++];
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          continue;
+        }
+        if (off + 2 > buf.length) break;
+        const segLen = buf.readUInt16BE(off);
+        if (segLen < 2 || off + segLen > buf.length) break;
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          if (off + 7 <= buf.length) {
+            return { height: buf.readUInt16BE(off + 3), width: buf.readUInt16BE(off + 5) };
+          }
+          return null;
+        }
+        off += segLen;
+      }
+      return null;
+    }
+    if (mime === "image/webp" && buf.length >= 30) {
+      const chunk = buf.subarray(12, 16).toString("latin1");
+      if (chunk === "VP8 " && buf.length >= 30) {
+        return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+      }
+      if (chunk === "VP8L" && buf.length >= 25) {
+        const b0 = buf[21], b1 = buf[22], b2 = buf[23], b3 = buf[24];
+        return {
+          width: 1 + (b0 | ((b1 & 0x3f) << 8)),
+          height: 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10)),
+        };
+      }
+      if (chunk === "VP8X" && buf.length >= 30) {
+        return {
+          width: 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)),
+          height: 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)),
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function extForMime(mime) {
+  switch (mime) {
+    case "image/png":
+      return ".png";
+    case "image/jpeg":
+      return ".jpg";
+    case "image/webp":
+      return ".webp";
+    case "image/gif":
+      return ".gif";
+    case "image/bmp":
+      return ".bmp";
+    case "image/tiff":
+      return ".tiff";
+    case "image/heic":
+    case "image/heif":
+      return ".heic";
+    default:
+      return "";
+  }
+}
+
+function resolvePublicOrigin(req) {
+  if (typeof config.publicBaseUrl === "string" && config.publicBaseUrl.trim()) {
+    try {
+      return new URL(config.publicBaseUrl.trim()).origin;
+    } catch {
+      return null;
+    }
+  }
+  const xfh = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const host = xfh || String(req.headers.host || "").trim();
+  if (!/^[A-Za-z0-9.-]+(:\d+)?$/.test(host)) return null;
+  const xfp = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  let proto;
+  if (xfp === "http" || xfp === "https") {
+    proto = xfp;
+  } else if (/^(localhost|127\.|\[::1\])/i.test(host)) {
+    proto = "http";
+  } else {
+    proto = "https";
+  }
+  return `${proto}://${host}`;
+}
+
+// ============================================================================
 // MCP Tool Definitions
 // ============================================================================
 
@@ -321,6 +570,54 @@ const TOOLS = [
         },
       },
       required: ["path"],
+    },
+  },
+  {
+    name: "read_image",
+    description:
+      "Load a local image file (PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC) from the allowed workspace and return it as inline image content so it is displayed in the chat and visible to the model. Use this instead of read_file for images, screenshots, renders, or charts. Large images are automatically downscaled / re-encoded when possible. If the result contains a previewUrl, share that link with the user so they can view the image directly.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Image file path (absolute inside workspace or relative to workspace root).",
+        },
+        max_dimension: {
+          type: "integer",
+          description:
+            "Optional: downscale so the longest edge is at most this many pixels (64 to 8192). Requires Windows or macOS.",
+        },
+        format: {
+          type: "string",
+          enum: ["auto", "png", "jpeg"],
+          description:
+            "Output encoding. 'auto' (default) keeps the original when possible, otherwise PNG, falling back to JPEG if still too large.",
+        },
+      },
+      required: ["path"],
+    },
+    _meta: {
+      ui: { resourceUri: IMAGE_VIEWER_URI },
+      "ui/resourceUri": IMAGE_VIEWER_URI,
+    },
+  },
+  {
+    name: "get_image_data",
+    description:
+      "Internal helper for the image viewer UI: returns cached image bytes for an image_id produced by read_image. Not intended for direct model use.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        image_id: {
+          type: "string",
+          description: "Cached image ID returned by read_image.",
+        },
+      },
+      required: ["image_id"],
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
     },
   },
   {
@@ -544,7 +841,7 @@ async function walkFiles(dir, out, maxFiles = 1500) {
   }
 }
 
-async function executeTool(name, args = {}) {
+async function executeTool(name, args = {}, ctx = {}) {
   switch (name) {
     case "list_workspace_roots": {
       return JSON.stringify(
@@ -590,7 +887,8 @@ async function executeTool(name, args = {}) {
       const buf = await fs.readFile(target);
       const sample = buf.subarray(0, Math.min(buf.length, 4096));
       if (sample.includes(0)) {
-        throw new Error(`File appears to be binary (${st.size} bytes): ${target}`);
+        const hint = sniffImageMime(buf) ? " It looks like an image; use the read_image tool to display it." : "";
+        throw new Error(`File appears to be binary (${st.size} bytes): ${target}.${hint}`);
       }
       const lines = buf.toString("utf8").split(/\r?\n/);
       const start = Math.max(1, Number(args.start_line ?? 1) || 1);
@@ -612,6 +910,119 @@ async function executeTool(name, args = {}) {
         truncatedByBytes ? ", truncated at 64KB" : ""
       })`;
       return header + "\n" + out.join("\n");
+    }
+
+    case "read_image": {
+      const target = assertAllowedPathSync(args.path, { allowRootItself: false });
+      const st = await fs.stat(target);
+      if (!st.isFile()) throw new Error(`Not a file: ${target}`);
+      if (st.size > MAX_IMAGE_SOURCE_BYTES) {
+        throw new Error(`Image too large (${st.size} bytes > ${MAX_IMAGE_SOURCE_BYTES} byte source limit).`);
+      }
+      const maxBytes = Math.max(64 * 1024, Number(config.maxImageBytes) || 4 * 1024 * 1024);
+      const format = ["png", "jpeg"].includes(args.format) ? args.format : "auto";
+      const maxDim = args.max_dimension
+        ? Math.max(64, Math.min(8192, Math.floor(Number(args.max_dimension)) || 0))
+        : 0;
+
+      const original = await fs.readFile(target);
+      const origMime = sniffImageMime(original);
+      if (!origMime) {
+        throw new Error(`Unrecognized or unsupported image format: ${target}`);
+      }
+
+      let buf = original;
+      let mime = origMime;
+      const notes = [];
+      const needsReencode =
+        maxDim > 0 || format !== "auto" || !NATIVE_IMAGE_MIMES.has(origMime) || original.length > maxBytes;
+
+      if (needsReencode && canTranscodeImages()) {
+        // Progressive attempts: requested size/format first, then shrink and/or fall back to JPEG.
+        let dim = maxDim || (original.length > maxBytes ? 2048 : 0);
+        let fmt = format === "jpeg" ? "jpeg" : "png";
+        let result = null;
+        for (let attempt = 0; attempt < 6; attempt++) {
+          result = await transcodeImage(target, { maxDim: dim, format: fmt });
+          if (result.buf.length <= maxBytes) break;
+          if (fmt === "png" && format === "auto") fmt = "jpeg";
+          else dim = Math.max(256, Math.floor((dim || 4096) * 0.7));
+        }
+        if (!result || result.buf.length > maxBytes) {
+          throw new Error(`Could not reduce image below ${maxBytes} bytes: ${target}`);
+        }
+        buf = result.buf;
+        mime = result.mime;
+        notes.push(`re-encoded ${origMime} -> ${mime}${result.note ? ` (${result.note})` : ""}`);
+      } else if (needsReencode) {
+        if (original.length > maxBytes) {
+          throw new Error(
+            `Image is ${original.length} bytes (> ${maxBytes} byte limit) and transcoding is unavailable on this platform.`
+          );
+        }
+        if (maxDim > 0 || format !== "auto") notes.push("resize/format options ignored (transcoding unavailable)");
+        if (!NATIVE_IMAGE_MIMES.has(origMime)) notes.push(`${origMime} returned as-is; some clients may not render it`);
+      }
+
+      const dims = imageDimensions(buf, mime);
+      const { id, expiresAt } = putCachedImage({
+        buf,
+        mime,
+        path: target,
+        width: dims ? dims.width : null,
+        height: dims ? dims.height : null,
+      });
+      const previewUrl =
+        config.imagePreviewLinks !== false && ctx.publicOrigin
+          ? `${ctx.publicOrigin}/img/${id}${extForMime(mime)}`
+          : null;
+      const ttlMin = Math.max(1, Math.round((expiresAt - Date.now()) / 60000));
+      const baseName = path.basename(target);
+      const summary = [
+        `Image: ${target}`,
+        `mimeType: ${mime}, bytes: ${buf.length}${buf !== original ? ` (original ${original.length} bytes)` : ""}`,
+        dims ? `size: ${dims.width}x${dims.height}` : "",
+        ...notes,
+        previewUrl
+          ? `Preview URL (valid ~${ttlMin} min; give this link to the user so they can open the image in the browser): ${previewUrl}`
+          : "",
+        previewUrl ? `Markdown: ![${baseName}](${previewUrl})` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      return {
+        content: [
+          { type: "image", data: buf.toString("base64"), mimeType: mime },
+          { type: "text", text: summary },
+        ],
+        structuredContent: {
+          path: target,
+          mimeType: mime,
+          bytes: buf.length,
+          originalBytes: original.length,
+          width: dims ? dims.width : null,
+          height: dims ? dims.height : null,
+          imageId: id,
+          previewUrl,
+          expiresAt: new Date(expiresAt).toISOString(),
+        },
+      };
+    }
+
+    case "get_image_data": {
+      const entry = getCachedImage(args.image_id);
+      if (!entry) {
+        throw new Error("Image expired or unknown; call read_image again.");
+      }
+      return {
+        content: [{ type: "text", text: `image ${entry.mime}, ${entry.buf.length} bytes` }],
+        structuredContent: {
+          mimeType: entry.mime,
+          data: entry.buf.toString("base64"),
+          width: entry.width,
+          height: entry.height,
+        },
+      };
     }
 
     case "write_file": {
@@ -815,7 +1226,7 @@ async function executeTool(name, args = {}) {
 // MCP JSON-RPC 2.0 Dispatcher (Stateless Streamable HTTP)
 // ============================================================================
 
-async function handleJsonRpcMessage(msg) {
+async function handleJsonRpcMessage(msg, ctx = {}) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return {
       jsonrpc: "2.0",
@@ -836,6 +1247,8 @@ async function handleJsonRpcMessage(msg) {
           event: "initialize",
           client: params?.clientInfo?.name || "unknown",
           protocolVersion: negotiated,
+          uiExtension: Boolean(params?.capabilities?.extensions?.["io.modelcontextprotocol/ui"]),
+          clientCapabilities: Object.keys(params?.capabilities || {}),
         });
         return {
           jsonrpc: "2.0",
@@ -844,10 +1257,11 @@ async function handleJsonRpcMessage(msg) {
             protocolVersion: negotiated,
             capabilities: {
               tools: { listChanged: false },
+              resources: { listChanged: false },
             },
             serverInfo: {
               name: "gemini-tailscale-local-mcp",
-              version: "1.0.0",
+              version: "1.2.0",
             },
             instructions: `Local coding workspace MCP. Allowed roots: ${RESOLVED_ROOTS.join(
               ", "
@@ -872,7 +1286,59 @@ async function handleJsonRpcMessage(msg) {
         };
 
       case "resources/list":
-        return { jsonrpc: "2.0", id, result: { resources: [] } };
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            resources: [
+              {
+                uri: IMAGE_VIEWER_URI,
+                name: "image-viewer",
+                title: "Image viewer",
+                description: "Inline viewer for read_image results",
+                mimeType: IMAGE_VIEWER_MIME,
+              },
+            ],
+          },
+        };
+
+      case "resources/templates/list":
+        return { jsonrpc: "2.0", id, result: { resourceTemplates: [] } };
+
+      case "resources/read": {
+        const uri = params?.uri;
+        if (uri !== IMAGE_VIEWER_URI) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32002, message: `Resource not found: ${uri}` },
+          };
+        }
+        const html = fsSync.readFileSync(path.join(__dirname, "image-viewer.html"), "utf8");
+        await appendAudit({ event: "resource_read", uri });
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: IMAGE_VIEWER_MIME,
+                text: html,
+                _meta: {
+                  ui: {
+                    prefersBorder: true,
+                    csp: {
+                      resourceDomains:
+                        ctx.publicOrigin && ctx.publicOrigin.startsWith("https://") ? [ctx.publicOrigin] : [],
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        };
+      }
 
       case "prompts/list":
         return { jsonrpc: "2.0", id, result: { prompts: [] } };
@@ -881,15 +1347,24 @@ async function handleJsonRpcMessage(msg) {
         const toolName = params?.name;
         const toolArgs = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
         try {
-          const text = await executeTool(toolName, toolArgs);
+          const output = await executeTool(toolName, toolArgs, ctx);
           await appendAudit({ event: "tool_call", tool: toolName, ok: true, path: toolArgs.path || toolArgs.cwd });
+          // Tools return either a plain string or a pre-built MCP content array (e.g. image blocks)
+          const content =
+            output && typeof output === "object" && Array.isArray(output.content)
+              ? output.content
+              : [{ type: "text", text: String(output) }];
+          const resultObj = {
+            content,
+            isError: false,
+          };
+          if (output && typeof output === "object" && output.structuredContent) {
+            resultObj.structuredContent = output.structuredContent;
+          }
           return {
             jsonrpc: "2.0",
             id,
-            result: {
-              content: [{ type: "text", text }],
-              isError: false,
-            },
+            result: resultObj,
           };
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -1003,6 +1478,34 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // Short-lived public image preview link (only images explicitly loaded via read_image)
+  const imgMatch = /^\/img\/([A-Za-z0-9_-]{32})(?:\.[a-z]{2,5})?$/.exec(pathname);
+  if (imgMatch && (req.method === "GET" || req.method === "HEAD")) {
+    const entry = config.imagePreviewLinks !== false ? getCachedImage(imgMatch[1]) : null;
+    if (!entry) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+    const safeName = path.basename(entry.path || "image").replace(/[^A-Za-z0-9._-]/g, "_");
+    res.writeHead(200, {
+      "Content-Type": entry.mime,
+      "Content-Length": entry.buf.length,
+      "Cache-Control": "private, max-age=300",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+      "Content-Disposition": `inline; filename="${safeName}"`,
+    });
+    if (req.method === "HEAD") {
+      res.end();
+    } else {
+      res.end(entry.buf);
+    }
+    await appendAudit({ event: "image_link", ok: true });
+    return;
+  }
+
   if (!isAuthorizedMcpRequest(req, pathname)) {
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "Not found" }));
@@ -1043,6 +1546,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  const ctx = { publicOrigin: resolvePublicOrigin(req) };
+
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
       res.writeHead(400, { "Content-Type": "application/json" });
@@ -1051,7 +1556,7 @@ const server = http.createServer(async (req, res) => {
     }
     const responses = [];
     for (const item of payload) {
-      const r = await handleJsonRpcMessage(item);
+      const r = await handleJsonRpcMessage(item, ctx);
       if (r !== null) responses.push(r);
     }
     if (responses.length === 0) {
@@ -1064,7 +1569,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const response = await handleJsonRpcMessage(payload);
+  const response = await handleJsonRpcMessage(payload, ctx);
   if (response === null) {
     res.writeHead(202);
     res.end();
